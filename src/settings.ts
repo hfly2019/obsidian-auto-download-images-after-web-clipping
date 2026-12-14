@@ -99,11 +99,11 @@ export const TRANSLATIONS: Record<string, TranslationMap> = {
     customFolderSettingDesc:          'Folder name relative to the note\'s directory. Default: attachments',
     customFolderPlaceholder:          'attachments',
     customTemplateFolderSettingName:  'Path template',
-    customTemplateFolderSettingDesc:  'Where to save images, starting from the vault root. Use {notename} for the note name, {notepath} for the note\'s folder, {date:FORMAT} for the date (e.g. {date:YYYY-MM} becomes 2026-08). Extension is added automatically.',
-    customTemplateFolderPlaceholder:  'assets/{date:YYYY-MM}/{notename}',
+    customTemplateFolderSettingDesc:  'Where to save images, starting from the vault root. Use {notename} / {{notename}} for the note name, {notepath} for the note\'s folder, {date:FORMAT} / {{date:FORMAT}} for the date (e.g. {{date:YYYYMM}} → 202612). Extension is added automatically.',
+    customTemplateFolderPlaceholder:  'assets/{{date:YYYYMM}}/{{date:YYYYMMDD}}',
     imageNameTemplateSettingName:     'Image filename template',
-    imageNameTemplateSettingDesc:     'Use {notename} for the note name, {index:NNN} for a numeric suffix (e.g. {index:01} gives a two-digit counter starting from 01), {date:FORMAT} for the date. Extension is added automatically.',
-    imageNameTemplatePlaceholder:     '{notename}-img-p{index:001}',
+    imageNameTemplateSettingDesc:     'Use {notename} for the note name, {index:NNN} for a numeric suffix (e.g. {index:01} gives a two-digit counter starting from 01), {date:FORMAT} / {{date:FORMAT}} for the date, and {{random:{length:6}}} for a 6-character 0-9A-Z random string. Extension is added automatically.',
+    imageNameTemplatePlaceholder:     'att_{{date:YYYYMMDDHHmmss}}_{{random:{length:6}}}',
     keepOriginalNameSettingName:      'Keep original note name',
     keepOriginalNameSettingDesc:      'When on, spaces in the note name are preserved instead of being converted to dashes. Characters illegal on the filesystem (\\ / : * ? " < > |) are always replaced.',
     previewLabel:                     (preview) => `→ ${preview}`,
@@ -172,11 +172,11 @@ export const TRANSLATIONS: Record<string, TranslationMap> = {
     customFolderSettingDesc:          '相对于笔记所在目录的子文件夹名称，默认为 attachments',
     customFolderPlaceholder:          'attachments',
     customTemplateFolderSettingName:  '路径模板',
-    customTemplateFolderSettingDesc:  '图片保存的位置，从库的根目录开始。可用 {notename} 代表笔记名，{notepath} 代表笔记所在文件夹，{date:日期格式} 代表日期（如 {date:YYYY-MM} 会转为如 2026-08 的年月形式）。',
-    customTemplateFolderPlaceholder:  'assets/{date:YYYY-MM}/{notename}',
+    customTemplateFolderSettingDesc:  '图片保存的位置，从库的根目录开始。可用 {notename} / {{notename}} 代表笔记名，{notepath} 代表笔记所在文件夹，{date:日期格式} / {{date:日期格式}} 代表日期（如 {{date:YYYYMM}} 会转为 202612）。',
+    customTemplateFolderPlaceholder:  'assets/{{date:YYYYMM}}/{{date:YYYYMMDD}}',
     imageNameTemplateSettingName:     '图片文件名模板',
-    imageNameTemplateSettingDesc:     '图片文件名模板。可用 {notename} 代表笔记名，{index:NNN} 数字后缀（如 {index:01} 代表从 01 开始的两位数字序号），同样可以使用 {date:日期格式}。不需要填写后缀名。',
-    imageNameTemplatePlaceholder:     '{notename}-img-p{index:001}',
+    imageNameTemplateSettingDesc:     '图片文件名模板。可用 {notename} 代表笔记名，{index:NNN} 数字后缀（如 {index:01} 代表从 01 开始的两位数字序号），{date:日期格式} / {{date:日期格式}} 代表日期，{{random:{length:6}}} 代表 6 位 0-9A-Z 随机串。不需要填写后缀名。',
+    imageNameTemplatePlaceholder:     'att_{{date:YYYYMMDDHHmmss}}_{{random:{length:6}}}',
     keepOriginalNameSettingName:      '保持原始笔记名',
     keepOriginalNameSettingDesc:      '开启后，笔记名中的空格将被保留，不再转为短横。文件系统非法字符（\\ / : * ? " < > |）始终会被替换。',
     previewLabel:                     (preview) => `→ ${preview}`,
@@ -245,10 +245,10 @@ export const DEFAULT_SETTINGS: AutoDownloadSettings = {
   watchFolders:           'Clippings',
   delayMs:                2000,
   language:               'auto',
-  attachmentPathMode:     'obsidian',
+  attachmentPathMode:     'customTemplate',
   customAttachmentFolder: 'attachments',
-  customTemplateFolder:   '_global/assets/{date:YYYY-MM}',
-  imageNameTemplate:      '{notename}-{index:1}',
+  customTemplateFolder:   'assets/{{date:YYYYMM}}/{{date:YYYYMMDD}}',
+  imageNameTemplate:      'att_{{date:YYYYMMDDHHmmss}}_{{random:{length:6}}}',
   keepOriginalNoteName:   false,
   enableContextMenu:      false,
 };
@@ -423,7 +423,7 @@ export class AutoDownloadSettingTab extends PluginSettingTab {
             .setPlaceholder(t.customTemplateFolderPlaceholder)
             .setValue(this.plugin.settings.customTemplateFolder)
             .onChange(async (value) => {
-              this.plugin.settings.customTemplateFolder = value.trim() || '_global/assets/{date:YYYY-MM}';
+              this.plugin.settings.customTemplateFolder = value.trim() || 'assets/{{date:YYYYMM}}/{{date:YYYYMMDD}}';
               await this.plugin.saveSettings();
               this.attachPreview(
                 pathTemplateSetting.settingEl,
@@ -448,7 +448,7 @@ export class AutoDownloadSettingTab extends PluginSettingTab {
           .setPlaceholder(t.imageNameTemplatePlaceholder)
           .setValue(this.plugin.settings.imageNameTemplate)
           .onChange(async (value) => {
-            this.plugin.settings.imageNameTemplate = value.trim() || '{notename}-{index:001}';
+            this.plugin.settings.imageNameTemplate = value.trim() || 'att_{{date:YYYYMMDDHHmmss}}_{{random:{length:6}}}';
             await this.plugin.saveSettings();
             this.attachPreview(
               nameSetting.settingEl,

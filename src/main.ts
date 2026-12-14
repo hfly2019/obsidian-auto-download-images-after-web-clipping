@@ -176,15 +176,60 @@ export function formatDateToken(token: string, date: Date = new Date()): string 
   return token.replace(/YYYY|YY|MM|M|DD|D|HH|H|mm|m|ss|s/g, (m) => map[m] ?? m);
 }
 
+// ─── 随机 token：借鉴 obsidian-custom-attachment-location 的语义 ──────────
+// ─── Random token: semantics ported from obsidian-custom-attachment-location ─
+// {{random:{length:6}}} → 6 chars from 0-9A-Z (digits + uppercase letters).
+interface RandomTokenFormat {
+  digits: boolean;
+  letters: boolean;
+  letterCase: 'lower' | 'mixed' | 'upper';
+  length: number;
+}
+
+function parseRandomTokenFormat(raw?: string): RandomTokenFormat {
+  const format: RandomTokenFormat = { digits: true, letters: true, letterCase: 'upper', length: 6 };
+  if (!raw) return format;
+  const text = raw.trim();
+  if (/^\d+$/.test(text)) {
+    format.length = parseInt(text, 10);
+    return format;
+  }
+  const lengthMatch = text.match(/length:\s*(\d+)/i);
+  if (lengthMatch?.[1]) format.length = parseInt(lengthMatch[1], 10);
+  if (/\bdigits:\s*false\b/i.test(text)) format.digits = false;
+  if (/\bletters:\s*false\b/i.test(text)) format.letters = false;
+  const caseMatch = text.match(/letterCase:\s*['"]?(lower|mixed|upper)['"]?/i);
+  if (caseMatch?.[1]) format.letterCase = caseMatch[1].toLowerCase() as RandomTokenFormat['letterCase'];
+  return format;
+}
+
+function fillRandomToken(raw?: string): string {
+  const format = parseRandomTokenFormat(raw);
+  let symbols = '';
+  if (format.digits) symbols += '0123456789';
+  if (format.letters) {
+    if (format.letterCase === 'lower') symbols += 'abcdefghijklmnopqrstuvwxyz';
+    else if (format.letterCase === 'mixed') symbols += 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    else symbols += 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  }
+  if (!symbols) return '';
+  let result = '';
+  for (let i = 0; i < format.length; i++) result += symbols[Math.floor(Math.random() * symbols.length)];
+  return result;
+}
+
 // 将文件名模板解析为最终文件名主干（不含扩展名，可从 settings.ts 导入）
 // Resolve a filename template to a stem (no extension); exported so settings.ts can import it
 export function formatNameTemplate(template: string, noteName: string, index: number, keepSpaces = false): string {
   let out = template;
-  out = out.replace(/{date:([^}]+)}/g, (_, fmt: string) => formatDateToken(fmt));
-  out = out.replace(/{notename}/g, noteName);
+  // {date:FORMAT} / {{date:FORMAT}} —— moment 风格日期格式
+  out = out.replace(/\{{1,2}date:([^\}]+)\}{1,2}/g, (_, fmt: string) => formatDateToken(fmt));
+  // {random} / {{random:{length:6}}} —— 与 Custom Attachment Location 一致的随机串
+  out = out.replace(/\{{1,2}random(?::(\{[^{}]*\}|[^}]+))?\}{1,2}/gi, (_, raw?: string) => fillRandomToken(raw));
+  out = out.replace(/\{{1,2}notename\}{1,2}/g, noteName);
   // {index:NNN} —— NNN 的位数决定补零宽度，数值决定起始值
   // {index:NNN} — width = number of digits in NNN, start = numeric value of NNN
-  out = out.replace(/{index:(\d+)}/g, (_, digits: string) => {
+  out = out.replace(/\{{1,2}index:(\d+)\}{1,2}/g, (_, digits: string) => {
     const width = digits.length;
     const start = parseInt(digits, 10);
     return zeroPad(start + index, width);
@@ -363,7 +408,7 @@ export default class AutoDownloadAttachmentsPlugin extends Plugin {
       case 'customTemplate': {
         // 路径模板从 vault 根目录解析，支持 {date:FORMAT} 和 {notename} 占位符
         // Path template resolved from vault root, supports {date:FORMAT} and {notename} tokens
-        return this.formatPathTemplate(customTemplateFolder || '_global/assets/{date:YYYY-MM}', file);
+        return this.formatPathTemplate(customTemplateFolder || 'assets/{{date:YYYYMM}}/{{date:YYYYMMDD}}', file);
       }
       default:
         return normalizePath('attachments');
@@ -382,13 +427,13 @@ export default class AutoDownloadAttachmentsPlugin extends Plugin {
     // Normalize separators to /, process per-segment, then rejoin
     // {notepath} 可能包含多段（如 Clippings/2026），先整体替换再按 / 拆段
     // {notepath} may contain multiple segments; replace it first, then split on /
-    const withNotePath = template.replace(/\\/g, '/').replace(/{notepath}/g, notePath);
+    const withNotePath = template.replace(/\\/g, '/').replace(/\{{1,2}notepath\}{1,2}/g, notePath);
     const segments = withNotePath.split('/');
     const resolved = segments
       .map(seg => {
         let out = seg;
-        out = out.replace(/{date:([^}]+)}/g, (_, fmt: string) => formatDateToken(fmt));
-        out = out.replace(/{notename}/g, noteName);
+        out = out.replace(/\{{1,2}date:([^\}]+)\}{1,2}/g, (_, fmt: string) => formatDateToken(fmt));
+        out = out.replace(/\{{1,2}notename\}{1,2}/g, noteName);
         return sanitizeFolderName(out, keepSpaces);
       })
       .filter(seg => seg.length > 0);
