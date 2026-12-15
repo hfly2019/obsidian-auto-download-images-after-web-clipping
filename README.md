@@ -1,87 +1,122 @@
 # Auto Download Images After Web Clipping
 
-[English](#english) | [中文](#中文)
+**English** | [简体中文](README_CN.md)
+
+[![GitHub release](https://img.shields.io/github/v/release/hfly2019/obsidian-auto-download-images-after-web-clipping?style=flat-square)](https://github.com/hfly2019/obsidian-auto-download-images-after-web-clipping/releases)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg?style=flat-square)](LICENSE)
+[![Obsidian Min Version](https://img.shields.io/badge/Obsidian-1.8.7%2B-purple.svg?style=flat-square)](https://obsidian.md)
+[![Platform](https://img.shields.io/badge/Platform-Desktop%20%26%20Mobile-brightgreen.svg?style=flat-square)](manifest.json)
+
+Automatically download remote images into your local Obsidian vault after web clipping (works with [Obsidian Web Clipper](https://chromewebstore.google.com/detail/obsidian-web-clipper/cnjifjpddelmedmihgijeibhnjfabmlf), ReadItLater, Omnivore, scripts, and manual pastes), rewriting links cleanly according to your vault settings.
 
 ---
 
-## English
+## ✨ Key Features
 
-When you use the [Obsidian Web Clipper](https://chromewebstore.google.com/detail/obsidian-web-clipper/cnjifjpddelmedmihgijeibhnjfabmlf) to save a webpage, images are not saved locally — they remain as remote URLs. This plugin automatically downloads those images and replaces the remote URLs with local references.
-
-### Installation
-
-Install from Obsidian Community Plugins: [Auto Download Images After Web Clipping](https://community.obsidian.md/plugins/auto-download-images-after-web-clipping)
-
-### Features
-
-- Automatically detects new web-clipped markdown files
-- Downloads all remote images in the background
-- Supports both Markdown image syntax (`![](url)`) and HTML `<img>` tags
-- **Hotlink bypass**: Uses the page source URL (from frontmatter) as Referer to bypass CDN hotlink protection
-- Desktop only (requires Node.js `https` module)
-
-### Configuration
-
-**Folder Monitoring** — By default, monitors the `Clippings` folder. You can add more folders.
-
-**Image Save Path** — Four modes:
-- Follow Obsidian's attachment settings
-- Create a subfolder named after the file
-- Custom subfolder relative to the file's directory
-- Custom path template (from vault root, **default**) — supports `{date:FORMAT}` / `{{date:FORMAT}}`, `{notename}` and `{notepath}` tokens. Default: `assets/{{date:YYYYMM}}/{{date:YYYYMMDD}}`
-
-**Image Filename Template** — Customize the downloaded image filename with tokens:
-- `{notename}` — the note's basename
-- `{index:NNN}` — zero-padded index; the number of digits is the padding width and the numeric value is the start, e.g. `{index:000}` → 000,001,002… (start from 0) or `{index:001}` → 001,002,003… (start from 1)
-- `{date:FORMAT}` / `{{date:FORMAT}}` — download date, e.g. `{{date:YYYYMMDDHHmmss}}` → 20261214213005
-- `{{random:{length:6}}}` — a 6-character `0-9A-Z` random string (semantics from *Custom Attachment Location*)
-- The file extension is added automatically from the downloaded image's type
-
-Default: `att_{{date:YYYYMMDDHHmmss}}_{{random:{length:6}}}` → e.g. `att_20261214213005_L7JLNO.webp`
+- 🌐 **Cross-Platform & Proxy Friendly (`isDesktopOnly: false`)**:
+  - Powered by Obsidian's native `requestUrl` — works on both **Desktop and Mobile (iOS / Android)** with zero Node.js dependencies.
+  - Full support for `http://`, `https://`, custom ports, and system proxies (Surge / Clash / VPN).
+- 🧩 **Structure-Aware Markdown & HTML Parser**:
+  - Accurately skips YAML frontmatter, fenced code blocks (`` ``` `` / `~~~`), and inline code spans so code examples in technical articles are never modified.
+  - Supports CommonMark angle-bracket URLs (`![alt](<url>)`), balanced parentheses in URLs (`Foo_(bar).jpg`), escaped alt brackets, linked images (`[![alt](img)](link)`), HTML entity decoding (`&amp;`), lazy-load attributes (`data-src`, `data-original`, `data-actualsrc`), HTML `width` preservation, and safe `\|` escaping inside Markdown tables.
+- 🛡️ **Multi-Stage Anti-Hotlink & Resilient Networking**:
+  - Resolves page Referer from `source / url / link / original_url / source_url / website / from` (with direct YAML parsing fallback before `metadataCache` catches up).
+  - Automatic Referer fallback chain: `pageReferer → built-in CDN domain hints (WeChat / Zhihu / Xiaohongshu / Bilibili / Weibo / X / etc.) → no Referer → image origin`.
+  - Detects and bypasses CDNs that return `200 OK` HTML hotlink-block pages; retries `429` / `408` / `5xx` with exponential backoff and `Retry-After`.
+  - 10-minute failure TTL for automatic triggers; **manual runs always clear and retry previously failed URLs**.
+- 🔬 **Magic-Byte Verification & Concurrency Safety**:
+  - Sniffs binary file signatures (PNG, JPEG, GIF, WebP, AVIF, HEIC, BMP, ICO, TIFF, SVG) to reject disguised HTML/JSON error pages and infer true file extensions (including `?wx_fmt=` / `?format=` query hints).
+  - Atomic path reservation eliminates concurrent TOCTOU overwrite races; configurable min/max image size guardrails.
+- ⚡ **Workflow & Power Features**:
+  - Watches both `create` (after `onLayoutReady`) and `modify` events with self-write loop prevention and in-flight reprocess queueing.
+  - **Command Palette & Editor Context Menu**: full support for keyboard workflows, mobile, and third-party file explorers (e.g., *Notebook Navigator*).
+  - **SHA-256 Deduplication**: reuses identical local images in the target folder instead of saving duplicates; supports `{{hash:8}}` template token.
+  - **Status Bar Progress**: live `⬇ AutoDL done/total` indicator (click to cancel ongoing batch runs).
+  - **Optional Extra Sources & Compression** (all opt-in, default off):
+    - Localize YAML frontmatter cover images (`cover, banner, image, thumbnail`).
+    - Decode inline Base64 `data:image/...;base64,...` images into local attachment files.
+    - Client-side Canvas compression / conversion to WebP or JPEG with optional max width (automatically skips SVG, GIF, ICO, AVIF, and animated WebP; keeps original if not smaller).
 
 ---
 
-## 中文
+## 🚀 Installation
 
-使用 [Obsidian Web Clipper](https://chromewebstore.google.com/detail/obsidian-web-clipper/cnjifjpddelmedmihgijeibhnjfabmlf) 剪藏网页时，图片不会保存到本地，仍然引用在线 URL。此插件会自动下载这些图片并替换为本地引用。
+### Via BRAT (Recommended)
 
-### 安装
+1. Install the **BRAT** community plugin in Obsidian.
+2. Open BRAT settings → **Add Beta plugin**.
+3. Enter `hfly2019/obsidian-auto-download-images-after-web-clipping` and click **Add Plugin**.
+4. Enable **Auto Download Images After Web Clipping** in Community Plugins.
 
-从 Obsidian 社区插件市场安装：[Auto Download Images After Web Clipping](https://community.obsidian.md/plugins/auto-download-images-after-web-clipping)
+### Manual Installation
 
-### 功能
-
-- 自动检测新剪藏的 Markdown 文件
-- 后台下载文件中所有远程图片
-- 支持 Markdown 图片语法和 HTML `<img>` 标签
-- **防盗链破解**：使用页面来源 URL（frontmatter 中的 source 字段）作为 Referer，绕过 CDN 防盗链
-- 仅桌面端（依赖 Node.js `https` 模块）
-
-### 配置
-
-**文件夹监听** — 默认监听 `Clippings` 文件夹，可添加更多。
-
-**图片保存路径** — 四种模式：
-- 跟随 Obsidian 附件设置
-- 创建与文件同名的子文件夹
-- 文件所在目录下的自定义子文件夹
-- 自定义路径模板（从 vault 根目录开始，**默认**）—— 支持 `{date:格式}` / `{{date:格式}}`、`{notename}` 与 `{notepath}` 占位符。默认：`assets/{{date:YYYYMM}}/{{date:YYYYMMDD}}`
-
-**图片文件名模板** — 用占位符自定义下载后的图片文件名：
-- `{notename}` —— 笔记名（不含扩展名）
-- `{index:NNN}` —— 补零序号；位数即补零宽度，数值即起始值。例如 `{index:000}` → 000,001,002…（从 0 开始）；`{index:001}` → 001,002,003…（从 1 开始）
-- `{date:格式}` / `{{date:格式}}` —— 下载日期，例如 `{{date:YYYYMMDDHHmmss}}` → 20261214213005
-- `{{random:{length:6}}}` —— 6 位 `0-9A-Z` 随机串（语义借鉴自 *Custom Attachment Location*）
-- 文件扩展名根据下载图片的实际类型自动追加
-
-默认：`att_{{date:YYYYMMDDHHmmss}}_{{random:{length:6}}}` → 例如 `att_20261214213005_L7JLNO.webp`
+1. Download `main.js`, `manifest.json`, and `styles.css` from the [latest Release](https://github.com/hfly2019/obsidian-auto-download-images-after-web-clipping/releases/latest).
+2. Place them in `<vault>/.obsidian/plugins/auto-download-images-after-web-clipping/`.
+3. Reload Obsidian and enable the plugin.
 
 ---
 
-## 🙏 致谢与修复说明 / Acknowledgements
+## 🎯 Commands & Menus
 
-本仓库是 [chenxiccc/obsidian-auto-download-images-after-web-clipping](https://github.com/chenxiccc/obsidian-auto-download-images-after-web-clipping) 的 fork，由原作者 [chenxiccc](https://github.com/chenxiccc) 创建并维护，遵循 **GPL-3.0** 许可证（fork 已完整保留原许可证与提交历史）。
+Open the Command Palette (`Cmd/Ctrl + P`):
 
-附件路径／命名 token 的 `{{date:...}}` 与 `{{random:{length:6}}}` 语义借鉴自 [Custom Attachment Location](https://github.com/mnaoumov/obsidian-custom-attachment-location)，由 [RainCat1998](https://github.com/RainCat1998) 创建、[Michael Naumov / mnaoumov](https://github.com/mnaoumov) 维护（MIT 许可证）。
+- `Download external images in current note`
+- `Download external images in current note's folder`
+- `Download external images in all watched folders`
+- `Clear failed image download cache`
+- `Cancel ongoing batch image download`
 
-**修复原因：** 原版默认使用 `obsidian` 附件模式、`_global/assets/{date:YYYY-MM}` 路径和 `{notename}-{index:1}` 文件名，且模板引擎只识别单花括号与 `{index:...}`，与知识库的附件规范不一致。本次将默认值改为 `assets/{{date:YYYYMM}}/{{date:YYYYMMDD}}` 与 `att_{{date:YYYYMMDDHHmmss}}_{{random:{length:6}}}`，并移植了参考插件的 token 行为（6 位 `0-9A-Z` 随机串），使剪藏图片严格落入规范目录与命名。上游 MIT 版权与许可声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+When **Add right-click menus** is enabled, context entries are also added to both the **File Explorer** (files & folders) and the **Note Editor**.
+
+---
+
+## ⚙️ Configuration
+
+| Setting | Default | Description |
+| :--- | :--- | :--- |
+| **Watch folders** | `Clippings` | Folders monitored automatically (one per line; use `/` or `*` for the whole vault). |
+| **Exclude folders** | *(empty)* | Folders excluded from automatic watching (takes precedence over watch folders). |
+| **Trigger on newly created files** | `true` | Watches `create` events after Obsidian layout is ready. |
+| **Debounce delay (ms)** | `2000` | Wait time after the last modification before processing. |
+| **Image save location** | `Custom path template` | Choose Obsidian settings, custom subfolder, note-name subfolder, or path template. |
+| **Path template** | `assets/{{date:YYYYMM}}/{{date:YYYYMMDD}}` | Vault-root path template supporting `{notename}`, `{notepath}`, `{date:FORMAT}`, `{{random:...}}`. |
+| **Image filename template** | `att_{{date:YYYYMMDDHHmmss}}_{{random:{length:6}}}` | Filename stem template supporting `{notename}`, `{index:NNN}`, `{date:FORMAT}`, `{{hash:8}}`, `{{random:...}}`. |
+| **Deduplicate identical images (SHA-256)** | `true` | Reuses existing attachments with identical SHA-256 hash in the target folder. |
+| **Ignore domains / URL patterns** | *(empty)* | Hostnames or `*` wildcard URL patterns to skip (e.g., `img.shields.io`). |
+| **Min / Max image size** | `256 B` / `25 MB` | Skips tracking pixels (SVG ≥ 32B exempt) and caps maximum download size. |
+| **Request timeout / Concurrency** | `15000 ms` / `3` | Per-request timeout and per-file parallel download limit (`1–10`). |
+| **Localize frontmatter cover images** | `false` | Opt-in localization for properties like `cover, banner, image, thumbnail`. |
+| **Save Base64 `data:image` locally** | `false` | Opt-in extraction of embedded Base64 images to local files. |
+| **Canvas compression / WebP** | `false` | Opt-in WebP/JPEG conversion with configurable quality (`10–100`) and max width. |
+
+### Template Tokens
+
+- `{notename}` / `{{notename}}` — Note basename (sanitized)
+- `{notepath}` / `{{notepath}}` — Note's parent folder path (path template)
+- `{date:FORMAT}` / `{{date:FORMAT}}` — Date tokens: `YYYY`, `YY`, `MM`, `M`, `DD`, `D`, `HH`, `H`, `mm`, `m`, `ss`, `s`, `SSS`
+- `{index:NNN}` / `{{index:NNN}}` — Zero-padded counter (`{index:01}` → `01, 02...`; `{index:000}` → `000, 001...`)
+- `{{hash}}` / `{{hash:8}}` — SHA-256 content hash prefix (`1–64` hex chars)
+- `{{random:{length:6}}}` — Random `0-9A-Z` string (supports `length`, `digits`, `letters`, `letterCase`)
+
+---
+
+## 🛠️ Development & Testing
+
+```bash
+# Install dependencies
+npm install
+
+# Run automated unit tests (Node built-in test runner)
+npm test
+
+# Production build (TypeScript check + esbuild minify)
+npm run build
+```
+
+---
+
+## 🙏 Acknowledgements & License
+
+- Maintained by [hfly2019](https://github.com/hfly2019), forked and enhanced from [chenxiccc/obsidian-auto-download-images-after-web-clipping](https://github.com/chenxiccc/obsidian-auto-download-images-after-web-clipping) created by [chenxiccc](https://github.com/chenxiccc).
+- `{{date:...}}` and `{{random:{length:6}}}` token semantics are ported from [Custom Attachment Location](https://github.com/mnaoumov/obsidian-custom-attachment-location) (MIT License; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+- Licensed under **GPL-3.0** — see [LICENSE](LICENSE) for full details.

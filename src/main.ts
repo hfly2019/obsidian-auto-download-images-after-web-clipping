@@ -1,97 +1,66 @@
-// Node.js Buffer 的最小类型声明（Electron 渲染进程可用，isDesktopOnly: true 保证始终存在）
-// Minimal type declaration for Node.js Buffer (available in Electron renderer, guaranteed by isDesktopOnly: true)
-declare class Buffer extends Uint8Array {
-  static concat(list: Buffer[]): Buffer;
-}
-
-import { Modal, Notice, Plugin, TFile, TFolder, normalizePath } from 'obsidian';
+import {
+  MarkdownView,
+  Modal,
+  Notice,
+  Platform,
+  Plugin,
+  TFile,
+  TFolder,
+  normalizePath,
+  requestUrl,
+} from 'obsidian';
 import {
   AutoDownloadSettings,
-  AutoDownloadSettingTab,
   DEFAULT_SETTINGS,
-  TranslationMap,
+  FileDownloadStats,
+} from './types';
+import {
   TRANSLATIONS,
+  TranslationMap,
   detectObsidianLang,
-} from './settings';
+} from './i18n';
+import { AutoDownloadSettingTab } from './settings';
+import {
+  formatDateToken,
+  formatNameTemplate,
+  formatPathTemplate,
+  isPathWatched,
+  parseFolderLines,
+  parseListItems,
+  sanitizeFolderName,
+  sanitizeNoteName,
+  zeroPad,
+} from './template';
+import {
+  applyImageReplacements,
+  extractImages,
+  extractSourceUrlFromFrontmatter,
+  extractUniqueFetchUrls,
+} from './parser';
+import {
+  decodeBase64DataUri,
+  sha256Hex,
+  validateImagePayload,
+} from './validator';
+import {
+  HttpFetchFn,
+  downloadImageWithRetry,
+  isUrlIgnored,
+} from './downloader';
+import { compressImageIfEnabled } from './compressor';
 
-// ─── 正则 / Regexes ────────────────────────────────────────────────────────
+// Re-export helpers for backward compatibility
+export { zeroPad, formatDateToken, formatNameTemplate };
 
-// Markdown 图片：![alt](https://...) 及带 title 变体 ![alt](https://... "title")
-// Markdown image: ![alt](https://...) and with optional title variant
-const MD_IMAGE_REGEX = /!\[([^\]]*)\]\((https?:\/\/[^\s)"']+)(?:\s+(?:"[^"]*"|'[^']*'))?\)/g;
-
-// HTML img 标签：<img src="https://..."> 或 <img src='https://...'>（属性顺序不限）
-// HTML img tag: <img src="https://..."> or <img src='https://...'> (attributes in any order)
-const HTML_IMG_REGEX = /<img\s[^>]*\bsrc=(?:"(https?:\/\/[^"]+)"|'(https?:\/\/[^']+)')[^>]*>/gi;
-
-// 最小文件大小：小于此值视为追踪像素，直接跳过（1 KB）
-// Minimum file size: files below this threshold are treated as tracking pixels and skipped (1 KB)
-const MIN_IMAGE_BYTES = 1024;
-
-// 下载失败后的重试间隔毫秒数 | Retry interval in milliseconds for failed downloads
-const RETRY_DELAY_MS = 1500;
-
-// 同时下载图片的最大并发数 | Maximum number of concurrent image downloads
-const DOWNLOAD_CONCURRENCY = 3;
-
-// 文件夹批量下载时同时处理的文件数 | Maximum number of files processed concurrently during folder batch downloads
 const BATCH_FILE_CONCURRENCY = 2;
-
-// 文件夹批量下载进度提示间隔 | Progress notice interval for folder batch downloads
 const BATCH_PROGRESS_INTERVAL = 10;
+const FAILED_URL_TTL_MS = 10 * 60 * 1000; // 10 minutes for automatic watch triggers
+const SELF_WRITE_IGNORE_MS = 1500;
+const MAX_FOLDER_DEDUP_SCAN_FILES = 500;
 
-// HTTP 重定向最大跟随次数 | Maximum number of redirect hops to follow
-const MAX_REDIRECTS = 5;
-
-// https 请求超时毫秒数 | https request timeout in milliseconds
-const HTTPS_TIMEOUT_MS = 15000;
-
-// 默认扩展名和下载失败哨兵值 | Default extension and download failure sentinel value
-const DEFAULT_EXT = '.jpg';
-const FAILED_DOWNLOAD = { buffer: null as ArrayBuffer | null, ext: DEFAULT_EXT };
-
-// MIME 类型到文件扩展名的映射表 | Map from MIME type to file extension
-const MIME_EXT_MAP: Record<string, string> = {
-  'image/jpeg':    '.jpg',
-  'image/png':     '.png',
-  'image/gif':     '.gif',
-  'image/webp':    '.webp',
-  'image/svg+xml': '.svg',
-  'image/avif':    '.avif',
-  'image/bmp':     '.bmp',
-};
-
-// 从 URL 推断扩展名的正则，与 MIME_EXT_MAP 的值保持同步
-// Regex for inferring extension from URL, kept in sync with MIME_EXT_MAP values
-const IMAGE_EXTS = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'avif', 'bmp'];
-const URL_EXT_REGEX = new RegExp(`\\.(${IMAGE_EXTS.join('|')})$`, 'i');
-
-// ─── Node.js https 模块的最小化类型定义 / Minimal type defs ────────────────
-
-interface HttpsResponse {
-  statusCode: number;
-  headers: Record<string, string | string[] | undefined>;
-  on(event: 'data', cb: (chunk: Uint8Array) => void): void;
-  on(event: 'end', cb: () => void): void;
-}
-
-interface HttpsRequest {
-  on(event: 'error', cb: (err: Error) => void): void;
-  on(event: 'timeout', cb: () => void): void;
-  destroy(): void;
-}
-
-interface HttpsOptions {
-  hostname: string;
-  path: string;
-  method: string;
-  headers: Record<string, string>;
-  timeout: number;
-}
-
-interface HttpsModule {
-  get(options: HttpsOptions, callback: (res: HttpsResponse) => void): HttpsRequest;
-}
+const IMAGE_EXTENSIONS = new Set([
+  'jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'avif', 'bmp', 'ico', 'tif', 'tiff', 'heic', 'heif',
+]);
 
 interface ExternalImageScanResult {
   file: TFile;
@@ -99,209 +68,80 @@ interface ExternalImageScanResult {
   imageCount: number;
 }
 
-// ─── 工具函数 / Utility functions ──────────────────────────────────────────
-
-// 根据是否使用 markdown 链接，生成最终的图片引用字符串（语法遵循 Obsidian「文件与链接 → 使用 Wiki 格式」；路径文本由 resolveLinkText 解析，已跟随「内部链接类型」）
-// Generate image reference string. Syntax follows Obsidian "Files & Links → Use Wiki Links"; link-text is resolved by resolveLinkText and already follows "New link format"
-function formatImageLink(linkText: string, alt: string, useMarkdownLinks: boolean): string {
-  if (useMarkdownLinks) return `![${alt}](<${linkText}>)`;
-  const display = alt.replace(/^\|/, '').trim();
-  return display ? `![[${linkText}|${display}]]` : `![[${linkText}]]`;
+export interface DownloadFileOptions {
+  cachedContent?: string;
+  manual?: boolean;
+  silent?: boolean;
 }
 
-// 为带链接的图片生成最终引用格式：[![alt](img)](link) 的替换
-// 在 wikilink 模式下丢弃外层链接（wikilink 不支持嵌套在 markdown 链接中），markdown 模式下保留
-// Generate final reference for linked images: replacement for [![alt](img)](link)
-// In wikilink mode, discard outer link (wikilink can't be nested in markdown links); preserve in markdown mode
-function formatLinkedImageLink(linkText: string, alt: string, linkUrl: string, useMarkdownLinks: boolean): string {
-  if (useMarkdownLinks) return `[![${alt}](<${linkText}>)](${linkUrl})`;
-  const display = alt.replace(/^\|/, '').trim();
-  return display ? `![[${linkText}|${display}]]` : `![[${linkText}]]`;
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise(r => window.setTimeout(r, ms));
-}
-
-function parseFolders(raw: string): string[] {
-  return raw
-    .split('\n')
-    .map(s => s.trim())
-    .filter(s => s.length > 0);
-}
-
-// 文件夹名清理：非法字符→下划线；keepSpaces=false 时空白→短横
-// Sanitize a folder name: illegal chars→underscore; whitespace→dash unless keepSpaces
-function sanitizeFolderName(name: string, keepSpaces = false): string {
-  let out = name.replace(/[\\/:*?"<>|]/g, '_');
-  if (!keepSpaces) out = out.replace(/\s+/g, '-');
-  out = out.replace(/^[.\s]+|[.\s]+$/g, '');
-  return out || 'attachments';
-}
-
-// 笔记名清理：非法字符→下划线；keepSpaces=false 时空白→短横
-// Sanitize a note name: illegal chars→underscore; whitespace→dash unless keepSpaces
-function sanitizeNoteName(basename: string, keepSpaces = false): string {
-  let out = basename.replace(/[\\/:*?"<>|]/g, '_');
-  if (!keepSpaces) out = out.replace(/\s+/g, '-');
-  return out;
-}
-
-// 左侧补零 | Left-pad a number with zeros to the given width
-export function zeroPad(num: number, width: number): string {
-  let s = String(num);
-  while (s.length < width) s = '0' + s;
-  return s;
-}
-
-// 日期格式化（手写子集，避免依赖 moment）| Date formatter (hand-written subset, no moment dependency)
-// 支持 token：YYYY YY MM M DD D HH H mm m ss s | Supported tokens
-export function formatDateToken(token: string, date: Date = new Date()): string {
-  const map: Record<string, string> = {
-    'YYYY': String(date.getFullYear()),
-    'YY':   String(date.getFullYear()).slice(-2),
-    'MM':   zeroPad(date.getMonth() + 1, 2),
-    'M':    String(date.getMonth() + 1),
-    'DD':   zeroPad(date.getDate(), 2),
-    'D':    String(date.getDate()),
-    'HH':   zeroPad(date.getHours(), 2),
-    'H':    String(date.getHours()),
-    'mm':   zeroPad(date.getMinutes(), 2),
-    'm':    String(date.getMinutes()),
-    'ss':   zeroPad(date.getSeconds(), 2),
-    's':    String(date.getSeconds()),
-  };
-  // 长令牌在前，避免 YY 抢占 YYYY、M 抢占 MM
-  // Longer tokens first to prevent YY matching inside YYYY, M inside MM, etc.
-  return token.replace(/YYYY|YY|MM|M|DD|D|HH|H|mm|m|ss|s/g, (m) => map[m] ?? m);
-}
-
-// ─── 随机 token：借鉴 obsidian-custom-attachment-location 的语义 ──────────
-// ─── Random token: semantics ported from obsidian-custom-attachment-location ─
-// {{random:{length:6}}} → 6 chars from 0-9A-Z (digits + uppercase letters).
-interface RandomTokenFormat {
-  digits: boolean;
-  letters: boolean;
-  letterCase: 'lower' | 'mixed' | 'upper';
-  length: number;
-}
-
-function parseRandomTokenFormat(raw?: string): RandomTokenFormat {
-  const format: RandomTokenFormat = { digits: true, letters: true, letterCase: 'upper', length: 6 };
-  if (!raw) return format;
-  const text = raw.trim();
-  if (/^\d+$/.test(text)) {
-    format.length = parseInt(text, 10);
-    return format;
-  }
-  const lengthMatch = text.match(/length:\s*(\d+)/i);
-  if (lengthMatch?.[1]) format.length = parseInt(lengthMatch[1], 10);
-  if (/\bdigits:\s*false\b/i.test(text)) format.digits = false;
-  if (/\bletters:\s*false\b/i.test(text)) format.letters = false;
-  const caseMatch = text.match(/letterCase:\s*['"]?(lower|mixed|upper)['"]?/i);
-  if (caseMatch?.[1]) format.letterCase = caseMatch[1].toLowerCase() as RandomTokenFormat['letterCase'];
-  return format;
-}
-
-function fillRandomToken(raw?: string): string {
-  const format = parseRandomTokenFormat(raw);
-  let symbols = '';
-  if (format.digits) symbols += '0123456789';
-  if (format.letters) {
-    if (format.letterCase === 'lower') symbols += 'abcdefghijklmnopqrstuvwxyz';
-    else if (format.letterCase === 'mixed') symbols += 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
-    else symbols += 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-  }
-  if (!symbols) return '';
-  let result = '';
-  for (let i = 0; i < format.length; i++) result += symbols[Math.floor(Math.random() * symbols.length)];
-  return result;
-}
-
-// 将文件名模板解析为最终文件名主干（不含扩展名，可从 settings.ts 导入）
-// Resolve a filename template to a stem (no extension); exported so settings.ts can import it
-export function formatNameTemplate(template: string, noteName: string, index: number, keepSpaces = false): string {
-  let out = template;
-  // {date:FORMAT} / {{date:FORMAT}} —— moment 风格日期格式
-  out = out.replace(/\{{1,2}date:([^\}]+)\}{1,2}/g, (_, fmt: string) => formatDateToken(fmt));
-  // {random} / {{random:{length:6}}} —— 与 Custom Attachment Location 一致的随机串
-  out = out.replace(/\{{1,2}random(?::(\{[^{}]*\}|[^}]+))?\}{1,2}/gi, (_, raw?: string) => fillRandomToken(raw));
-  out = out.replace(/\{{1,2}notename\}{1,2}/g, noteName);
-  // {index:NNN} —— NNN 的位数决定补零宽度，数值决定起始值
-  // {index:NNN} — width = number of digits in NNN, start = numeric value of NNN
-  out = out.replace(/\{{1,2}index:(\d+)\}{1,2}/g, (_, digits: string) => {
-    const width = digits.length;
-    const start = parseInt(digits, 10);
-    return zeroPad(start + index, width);
-  });
-  // 非法文件名字符永远替换；空白仅在 keepSpaces=false 时转短横
-  // Illegal filename chars always replaced; whitespace→dash only unless keepSpaces
-  out = out.replace(/[\\/:*?"<>|]/g, '_');
-  if (!keepSpaces) out = out.replace(/\s+/g, '-');
-  return out;
-}
-
-/**
- * 以有限并发度运行异步任务列表，返回与入参顺序一致的结果数组
- * Run async tasks with a concurrency limit; returns results in the same order as input
- */
 async function runWithConcurrency<T>(tasks: Array<() => Promise<T>>, limit: number): Promise<T[]> {
+  if (tasks.length === 0) return [];
   const results: T[] = new Array<T>(tasks.length);
   let nextIndex = 0;
+  const workerCount = Math.max(1, Math.min(limit, tasks.length));
   async function worker() {
     while (nextIndex < tasks.length) {
       const i = nextIndex++;
       results[i] = await tasks[i]!();
     }
   }
-  await Promise.all(
-    Array.from({ length: Math.min(limit, tasks.length) }, worker)
-  );
+  await Promise.all(Array.from({ length: workerCount }, worker));
   return results;
 }
 
-// 从 frontmatter 的 source 字段提取网页来源 URL 作为 Referer
-// Extract source page URL from frontmatter's 'source' field to use as Referer
-function extractRefererFromFrontmatter(frontmatter: Record<string, unknown> | undefined | null): string | undefined {
-  if (!frontmatter) return undefined;
-  const value = frontmatter['source'];
-  if (typeof value === 'string' && /^https?:\/\//.test(value)) {
-    return value.trim();
-  }
-  return undefined;
-}
-
-// ─── 主插件 / Main plugin ──────────────────────────────────────────────────
-
 export default class AutoDownloadAttachmentsPlugin extends Plugin {
-  settings: AutoDownloadSettings;
+  settings: AutoDownloadSettings = { ...DEFAULT_SETTINGS };
 
-  // 正在处理的文件路径锁，防止同一文件被并发处理
-  // Lock set for files being processed, preventing concurrent processing of the same file
-  private processingFiles: Set<string>;
+  // In-flight file lock + pending re-run queue for edits arriving mid-download
+  private processingFiles: Set<string> = new Set();
+  private pendingReprocess: Set<string> = new Set();
 
-  // 本次会话内下载失败/跳过的 URL 黑名单，避免反复重试
-  // Session-level blacklist of failed/skipped URLs to avoid repeated retries
-  // 批量下载也共享该黑名单：同一 URL 在某个文件失败后，后续文件会跳过它，避免重复失败。
-  // Folder batch downloads share this blacklist: after one file fails a URL, later files skip it to avoid repeated failures.
-  private failedUrls: Set<string>;
+  // Timestamps of our own vault.process write-backs to prevent self-trigger loops
+  private selfWriteTimestamps: Map<string, number> = new Map();
 
-  // 每个文件的防抖计时器 | Debounce timers per file
-  private debounceTimers: Map<string, number>;
+  // Session failure cache with TTL (automatic triggers respect TTL; manual triggers always retry)
+  private failedUrlTimestamps: Map<string, number> = new Map();
 
-  // 缓存的已解析语言 | Cached resolved language
-  _resolvedLang: string;
+  // Per-file debounce timers
+  private debounceTimers: Map<string, number> = new Map();
 
-  // 缓存的监听文件夹列表 | Cached watched folders list
-  _watchedFolders: string[];
+  // Atomic in-memory path reservation to prevent concurrent TOCTOU overwrites
+  private reservedPaths: Set<string> = new Set();
 
-  // 缓存的 User-Agent（复用 Obsidian 自带的 UA）
-  // Cached User-Agent (reuses Obsidian's own UA)
-  _userAgent: string = '';
+  // Lazy SHA-256 index per target attachment folder (folder -> (sha256 -> filePath))
+  private folderHashIndex: Map<string, Map<string, string>> = new Map();
+  private folderIndexPromises: Map<string, Promise<Map<string, string>>> = new Map();
+  // In-flight deduplicated binary creations keyed by `${folder}\0${hash}` to prevent parallel duplicate writes
+  private inflightDedupCreates: Map<string, Promise<{ destPath: string; tfile: TFile }>> = new Map();
 
-  // 缓存的 Node.js https 模块引用（仅桌面端可用）
-  // Cached Node.js https module reference (desktop only)
-  private _httpsModule: HttpsModule | null = null;
+  // Status bar progress state & batch cancellation token
+  private statusBarEl: HTMLElement | null = null;
+  private statusDone = 0;
+  private statusTotal = 0;
+  private batchRunning = false;
+  private activeBatchAbort: { cancelled: boolean } | null = null;
+
+  _resolvedLang = 'en';
+  _watchedFolders: string[] = [];
+  _excludeFolders: string[] = [];
+  _ignoreDomains: string[] = [];
+  _frontmatterImageProps: string[] = [];
+  _userAgent = '';
+
+  // Cross-platform transport via Obsidian requestUrl (respects system proxy, supports HTTP/HTTPS & Mobile)
+  private readonly obsidianFetch: HttpFetchFn = async (params) => {
+    const res = await requestUrl({
+      url: params.url,
+      method: params.method,
+      headers: params.headers,
+      throw: false,
+    });
+    return {
+      status: res.status,
+      headers: res.headers ?? {},
+      arrayBuffer: res.arrayBuffer,
+    };
+  };
 
   get t(): TranslationMap {
     return TRANSLATIONS[this._resolvedLang] ?? TRANSLATIONS['en']!;
@@ -311,39 +151,38 @@ export default class AutoDownloadAttachmentsPlugin extends Plugin {
     await this.loadSettings();
     this.addSettingTab(new AutoDownloadSettingTab(this.app, this));
 
-    this.processingFiles = new Set();
-    this.failedUrls = new Set();
-    this.debounceTimers = new Map();
-
-    // 缓存 https 模块（仅 Electron 桌面端可用）
-    // Cache https module (only available in Electron desktop)
-    try {
-      this._httpsModule = (window as unknown as { require(id: 'https'): HttpsModule }).require('https');
-    } catch {
-      this._httpsModule = null;
+    // Status bar progress item (Desktop only — addStatusBarItem is unavailable on Mobile)
+    if (!Platform.isMobile) {
+      const statusEl = this.addStatusBarItem();
+      if (statusEl) {
+        this.statusBarEl = statusEl;
+        this.statusBarEl.addClass('auto-dl-status-bar', 'auto-dl-status-hidden');
+        this.statusBarEl.addEventListener('click', () => {
+          if (this.activeBatchAbort && !this.activeBatchAbort.cancelled) {
+            this.activeBatchAbort.cancelled = true;
+            new Notice(this.t.noticeBatchCancelling);
+          }
+        });
+      }
     }
 
+    // Watch modify events immediately
     this.registerEvent(
       this.app.vault.on('modify', (file) => {
-        if (!(file instanceof TFile)) return;
-        if (!file.path.endsWith('.md')) return;
-        if (!this.isWatched(file.path)) return;
-
-        // 防抖：每次修改都重置计时器，静止 delayMs 后才真正触发
-        // Debounce: reset timer on every modification, trigger only after delayMs of inactivity
-        if (this.debounceTimers.has(file.path)) {
-          window.clearTimeout(this.debounceTimers.get(file.path));
-        }
-        const timer = window.setTimeout(() => {
-          this.debounceTimers.delete(file.path);
-          void this.downloadImagesInFile(file);
-        }, this.settings.delayMs);
-        this.debounceTimers.set(file.path, timer);
+        if (file instanceof TFile) this.handleVaultFileEvent(file, 'modify');
       })
     );
 
-    // 右键菜单：给文件 / 文件夹加入「按需下载外部图片」入口
-    // Context menu: on-demand download entry for files and folders
+    // Watch create events ONLY after layout is ready (avoids initial vault startup flood)
+    this.app.workspace.onLayoutReady(() => {
+      this.registerEvent(
+        this.app.vault.on('create', (file) => {
+          if (file instanceof TFile) this.handleVaultFileEvent(file, 'create');
+        })
+      );
+    });
+
+    // File explorer right-click menu
     this.registerEvent(
       this.app.workspace.on('file-menu', (menu, file) => {
         if (!this.settings.enableContextMenu) return;
@@ -361,11 +200,86 @@ export default class AutoDownloadAttachmentsPlugin extends Plugin {
             item
               .setTitle(t.menuDownloadFile)
               .setIcon('download')
-              .onClick(() => { void this.downloadImagesInFile(file); });
+              .onClick(() => { void this.downloadImagesInFile(file, { manual: true }); });
           });
         }
       })
     );
+
+    // Editor right-click menu (works regardless of file explorer plugin, e.g. Notebook Navigator)
+    this.registerEvent(
+      this.app.workspace.on('editor-menu', (menu, _editor, info) => {
+        if (!this.settings.enableContextMenu) return;
+        const file = info.file;
+        if (!(file instanceof TFile) || file.extension !== 'md') return;
+        menu.addItem(item => {
+          item
+            .setTitle(this.t.menuDownloadFile)
+            .setIcon('download')
+            .onClick(() => { void this.downloadImagesInFile(file, { manual: true }); });
+        });
+      })
+    );
+
+    // Command Palette commands (always available on Desktop & Mobile, including with Notebook Navigator)
+    this.addCommand({
+      id: 'download-current-file-images',
+      name: this.t.cmdDownloadCurrentFile,
+      checkCallback: (checking) => {
+        const file = this.getActiveMarkdownFile();
+        if (!file) return false;
+        if (!checking) {
+          void this.downloadImagesInFile(file, { manual: true });
+        }
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: 'download-current-folder-images',
+      name: this.t.cmdDownloadCurrentFolder,
+      checkCallback: (checking) => {
+        const file = this.getActiveMarkdownFile();
+        const folder = file?.parent;
+        if (!folder) return false;
+        if (!checking) {
+          void this.downloadFolderExternalImages(folder);
+        }
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: 'download-watched-folders-images',
+      name: this.t.cmdDownloadWatchedFolders,
+      callback: () => {
+        void this.downloadWatchedFoldersExternalImages();
+      },
+    });
+
+    this.addCommand({
+      id: 'clear-failed-download-cache',
+      name: this.t.cmdClearFailedCache,
+      callback: () => {
+        const count = this.failedUrlTimestamps.size;
+        this.failedUrlTimestamps.clear();
+        this.folderHashIndex.clear();
+        new Notice(this.t.noticeCacheCleared(count));
+      },
+    });
+
+    this.addCommand({
+      id: 'cancel-batch-image-download',
+      name: this.t.cmdCancelBatch,
+      checkCallback: (checking) => {
+        if (!this.activeBatchAbort || this.activeBatchAbort.cancelled) return false;
+        if (!checking) {
+          this.activeBatchAbort.cancelled = true;
+          new Notice(this.t.noticeBatchCancelling);
+        }
+        return true;
+      },
+    });
 
     const folders = this._watchedFolders.join(', ');
     console.debug(this.t.consoleLoaded(folders));
@@ -374,238 +288,576 @@ export default class AutoDownloadAttachmentsPlugin extends Plugin {
   onunload(): void {
     for (const timer of this.debounceTimers.values()) window.clearTimeout(timer);
     this.debounceTimers.clear();
+    if (this.activeBatchAbort) this.activeBatchAbort.cancelled = true;
+    this.statusBarEl?.remove();
+    this.statusBarEl = null;
+  }
+
+  private getActiveMarkdownFile(): TFile | null {
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (view?.file instanceof TFile && view.file.extension === 'md') return view.file;
+    const active = this.app.workspace.getActiveFile();
+    return active instanceof TFile && active.extension === 'md' ? active : null;
+  }
+
+  private handleVaultFileEvent(file: TFile, kind: 'create' | 'modify'): void {
+    if (file.extension !== 'md') return;
+    if (kind === 'create' && !this.settings.autoWatchOnCreate) return;
+    if (!this.isWatched(file.path)) return;
+
+    // Ignore modify events caused by our own vault.process write-back
+    if (kind === 'modify') {
+      const lastSelfWrite = this.selfWriteTimestamps.get(file.path);
+      if (lastSelfWrite !== undefined) {
+        if (Date.now() - lastSelfWrite < SELF_WRITE_IGNORE_MS) return;
+        this.selfWriteTimestamps.delete(file.path);
+      }
+    }
+
+    // If this file is currently being downloaded, queue one clean follow-up pass
+    if (this.processingFiles.has(file.path)) {
+      this.pendingReprocess.add(file.path);
+      return;
+    }
+
+    this.scheduleFileDownload(file);
+  }
+
+  private scheduleFileDownload(file: TFile): void {
+    const scheduledPath = file.path;
+    const existing = this.debounceTimers.get(scheduledPath);
+    if (existing !== undefined) window.clearTimeout(existing);
+
+    const timer = window.setTimeout(() => {
+      this.debounceTimers.delete(scheduledPath);
+      // Re-verify file still exists and still matches watch rules (handles rename/move during debounce window)
+      if (this.app.vault.getAbstractFileByPath(file.path) !== file) return;
+      if (!this.isWatched(file.path)) return;
+      void this.downloadImagesInFile(file, { manual: false });
+    }, Math.max(0, this.settings.delayMs));
+    this.debounceTimers.set(scheduledPath, timer);
   }
 
   isWatched(filePath: string): boolean {
-    return this._watchedFolders.some(folder => {
-      const prefix = folder.endsWith('/') ? folder : folder + '/';
-      return filePath.startsWith(prefix);
-    });
+    return isPathWatched(filePath, this._watchedFolders, this._excludeFolders);
+  }
+
+  private getExtractOptions() {
+    return {
+      includeBase64: this.settings.localizeBase64Images,
+      includeFrontmatterProps: this.settings.localizeFrontmatterImages
+        ? this._frontmatterImageProps
+        : [],
+    };
+  }
+
+  private isFailedCached(url: string): boolean {
+    const ts = this.failedUrlTimestamps.get(url);
+    if (ts === undefined) return false;
+    if (Date.now() - ts >= FAILED_URL_TTL_MS) {
+      this.failedUrlTimestamps.delete(url);
+      return false;
+    }
+    return true;
+  }
+
+  private markFailedUrl(url: string): void {
+    this.failedUrlTimestamps.set(url, Date.now());
+  }
+
+  private updateStatusBar(deltaDone: number, deltaTotal: number): void {
+    this.statusDone += deltaDone;
+    this.statusTotal += deltaTotal;
+
+    const finished = this.statusTotal <= 0 || this.statusDone >= this.statusTotal;
+    if (finished) {
+      this.statusDone = 0;
+      this.statusTotal = 0;
+    }
+
+    if (!this.statusBarEl) return;
+
+    if (finished) {
+      this.statusBarEl.addClass('auto-dl-status-hidden');
+      this.statusBarEl.removeClass('is-cancellable');
+      this.statusBarEl.setText('');
+      this.statusBarEl.removeAttribute('aria-label');
+      return;
+    }
+
+    this.statusBarEl.removeClass('auto-dl-status-hidden');
+    this.statusBarEl.setText(this.t.statusDownloading(this.statusDone, this.statusTotal));
+    if (this.activeBatchAbort && !this.activeBatchAbort.cancelled) {
+      this.statusBarEl.addClass('is-cancellable');
+      this.statusBarEl.setAttribute('aria-label', this.t.statusCancelTooltip);
+    } else {
+      this.statusBarEl.removeClass('is-cancellable');
+      this.statusBarEl.removeAttribute('aria-label');
+    }
   }
 
   resolveAttachmentFolder(file: TFile): string {
     const { attachmentPathMode, customAttachmentFolder, customTemplateFolder } = this.settings;
-    const fileDir = file.parent?.path ?? '';
+    const rawDir = file.parent?.path ?? '';
+    const fileDir = rawDir === '/' ? '' : rawDir;
 
     switch (attachmentPathMode) {
       case 'obsidian': {
         const vaultWithConfig = this.app.vault as typeof this.app.vault & { getConfig(key: string): unknown };
         const setting = (vaultWithConfig.getConfig('attachmentFolderPath') as string | undefined) ?? 'attachments';
-        if (setting === '/') return normalizePath('/');
+        if (setting === '/' || setting === '') return '';
+        if (setting === './') return fileDir ? normalizePath(fileDir) : '';
         if (setting.startsWith('./')) {
-          return normalizePath(`${fileDir}/${setting.slice(2)}`);
+          const sub = setting.slice(2);
+          return normalizePath(fileDir ? `${fileDir}/${sub}` : sub);
         }
         return normalizePath(setting);
       }
       case 'custom': {
         const subFolder = (customAttachmentFolder || 'attachments').trim();
-        return normalizePath(`${fileDir}/${subFolder}`);
+        return normalizePath(fileDir ? `${fileDir}/${subFolder}` : subFolder);
       }
       case 'samename': {
         const safeName = sanitizeFolderName(file.basename, this.settings.keepOriginalNoteName);
-        return normalizePath(`${fileDir}/${safeName}`);
+        return normalizePath(fileDir ? `${fileDir}/${safeName}` : safeName);
       }
       case 'customTemplate': {
-        // 路径模板从 vault 根目录解析，支持 {date:FORMAT} 和 {notename} 占位符
-        // Path template resolved from vault root, supports {date:FORMAT} and {notename} tokens
-        return this.formatPathTemplate(customTemplateFolder || 'assets/{{date:YYYYMM}}/{{date:YYYYMMDD}}', file);
+        return this.formatPathTemplate(
+          customTemplateFolder || DEFAULT_SETTINGS.customTemplateFolder,
+          file
+        );
       }
       default:
         return normalizePath('attachments');
     }
   }
 
-  // 将路径模板解析为 vault 根目录下的绝对路径
-  // Resolve a path template into an absolute path from the vault root
   formatPathTemplate(template: string, file: TFile): string {
-    const keepSpaces = this.settings.keepOriginalNoteName;
-    const noteName  = sanitizeNoteName(file.basename, keepSpaces);
-    // {notepath} 展开为笔记所在文件夹路径（vault 相对路径，已含 /）
-    // {notepath} expands to the note's parent folder path (vault-relative, includes /)
-    const notePath  = file.parent?.path ?? '';
-    // 统一分隔符为 /，按段处理，逐段做占位符替换与清理，再重新拼接
-    // Normalize separators to /, process per-segment, then rejoin
-    // {notepath} 可能包含多段（如 Clippings/2026），先整体替换再按 / 拆段
-    // {notepath} may contain multiple segments; replace it first, then split on /
-    const withNotePath = template.replace(/\\/g, '/').replace(/\{{1,2}notepath\}{1,2}/g, notePath);
-    const segments = withNotePath.split('/');
-    const resolved = segments
-      .map(seg => {
-        let out = seg;
-        out = out.replace(/\{{1,2}date:([^\}]+)\}{1,2}/g, (_, fmt: string) => formatDateToken(fmt));
-        out = out.replace(/\{{1,2}notename\}{1,2}/g, noteName);
-        return sanitizeFolderName(out, keepSpaces);
+    return normalizePath(
+      formatPathTemplate(template, {
+        noteName: file.basename,
+        notePath: file.parent?.path ?? '',
+        keepSpaces: this.settings.keepOriginalNoteName,
       })
-      .filter(seg => seg.length > 0);
-    return normalizePath(resolved.join('/'));
+    );
   }
 
-  // 将文件名模板解析为最终文件名主干（不含扩展名）
-  // Resolve a filename template into the final name stem (without extension)
-  formatNameTemplate(template: string, noteName: string, index: number): string {
-    return formatNameTemplate(template, noteName, index, this.settings.keepOriginalNoteName);
+  formatNameTemplate(template: string, noteName: string, index: number, hash?: string): string {
+    return formatNameTemplate(template, noteName, index, this.settings.keepOriginalNoteName, { hash });
   }
 
-  async downloadImagesInFile(file: TFile, cachedContent?: string): Promise<void> {
-    if (this.processingFiles.has(file.path)) return;
-    this.processingFiles.add(file.path);
+  private async getOrBuildFolderHashIndex(folderPath: string): Promise<Map<string, string>> {
+    const existing = this.folderHashIndex.get(folderPath);
+    if (existing) return existing;
+
+    const inflight = this.folderIndexPromises.get(folderPath);
+    if (inflight) return inflight;
+
+    const promise = (async () => {
+      try {
+        const map = new Map<string, string>();
+        const abstract = folderPath
+          ? this.app.vault.getAbstractFileByPath(folderPath)
+          : this.app.vault.getRoot();
+
+        if (abstract instanceof TFolder) {
+          const imageFiles = abstract.children.filter(
+            (c): c is TFile => c instanceof TFile && IMAGE_EXTENSIONS.has(c.extension.toLowerCase())
+          );
+          // Guard against scanning massive flat directories (>500 images) on first hit
+          if (imageFiles.length <= MAX_FOLDER_DEDUP_SCAN_FILES) {
+            await runWithConcurrency(
+              imageFiles.map(tf => async () => {
+                try {
+                  const buf = await this.app.vault.readBinary(tf);
+                  const hash = await sha256Hex(buf);
+                  if (!map.has(hash)) map.set(hash, tf.path);
+                } catch {
+                  // Skip unreadable files
+                }
+              }),
+              4
+            );
+          }
+        }
+
+        this.folderHashIndex.set(folderPath, map);
+        return map;
+      } finally {
+        this.folderIndexPromises.delete(folderPath);
+      }
+    })();
+
+    this.folderIndexPromises.set(folderPath, promise);
+    return promise;
+  }
+
+  private async createBinaryUnique(
+    folder: string,
+    baseName: string,
+    buffer: ArrayBuffer
+  ): Promise<{ destPath: string; tfile: TFile }> {
+    const ext = baseName.match(/\.[^.]+$/)?.[0] ?? '';
+    const stem = baseName.slice(0, baseName.length - ext.length);
+    const joinFolder = (name: string) =>
+      folder && folder !== '/' ? normalizePath(`${folder}/${name}`) : normalizePath(name);
+
+    for (let attempt = 0; attempt <= 100; attempt++) {
+      const suffix =
+        attempt === 0
+          ? ''
+          : attempt <= 98
+            ? `(${attempt + 1})`
+            : `(${Date.now()}_${attempt})`;
+      const candidate = joinFolder(`${stem}${suffix}${ext}`);
+
+      if (this.reservedPaths.has(candidate)) continue;
+      this.reservedPaths.add(candidate);
+
+      try {
+        if (await this.app.vault.adapter.exists(candidate)) {
+          continue;
+        }
+        try {
+          const tfile = await this.app.vault.createBinary(candidate, buffer);
+          return { destPath: candidate, tfile };
+        } catch (err) {
+          // If another concurrent writer claimed candidate in the tiny window, retry with next suffix
+          // rather than silently overwriting someone else's image!
+          if (await this.app.vault.adapter.exists(candidate)) {
+            continue;
+          }
+          throw err;
+        }
+      } finally {
+        this.reservedPaths.delete(candidate);
+      }
+    }
+
+    throw new Error(`Unable to allocate unique filename for ${baseName} in ${folder}`);
+  }
+
+  async downloadImagesInFile(
+    file: TFile,
+    optionsOrContent?: string | DownloadFileOptions
+  ): Promise<FileDownloadStats> {
+    const emptyStats: FileDownloadStats = {
+      succeeded: 0,
+      reused: 0,
+      failed: 0,
+      skipped: 0,
+      failedUrls: [],
+    };
+    const opts: DownloadFileOptions =
+      typeof optionsOrContent === 'string'
+        ? { cachedContent: optionsOrContent, manual: true }
+        : (optionsOrContent ?? {});
+    const manual = opts.manual ?? false;
+    const silent = opts.silent ?? false;
+
+    // Capture immutable lock key in case Obsidian mutates file.path during a rename mid-download
+    const lockKey = file.path;
+    if (this.processingFiles.has(lockKey)) return emptyStats;
+    this.processingFiles.add(lockKey);
 
     const t = this.t;
+    let trackedTotal = 0;
+    let trackedDone = 0;
 
     try {
-      let content = cachedContent;
+      let content = opts.cachedContent;
       if (content === undefined) {
         try {
           content = await this.app.vault.read(file);
         } catch (err) {
           console.error(t.consoleReadError, err);
-          return;
+          return emptyStats;
         }
       }
 
-      const mdMatches = [...content.matchAll(MD_IMAGE_REGEX)];
-      const htmlMatches = [...content.matchAll(HTML_IMG_REGEX)];
-      if (mdMatches.length === 0 && htmlMatches.length === 0) return;
+      const extractOpts = this.getExtractOptions();
+      const allRefs = extractImages(content, extractOpts);
+      if (allRefs.length === 0) {
+        if (manual && !silent) new Notice(t.noticeNoExternal(file.basename));
+        return emptyStats;
+      }
 
+      // Deduplicate URLs preserving first-appearance order & filter ignored domains
+      const urlMeta = new Map<string, { isDataUri: boolean }>();
+      let skippedCount = 0;
+      for (const ref of allRefs) {
+        if (urlMeta.has(ref.fetchUrl)) continue;
+        if (!ref.isDataUri && isUrlIgnored(ref.fetchUrl, this._ignoreDomains)) {
+          skippedCount++;
+          continue;
+        }
+        urlMeta.set(ref.fetchUrl, { isDataUri: ref.isDataUri });
+      }
+
+      const candidateUrls = [...urlMeta.keys()];
+
+      // Manual triggers ALWAYS clear and retry previously failed URLs
+      if (manual) {
+        for (const u of candidateUrls) this.failedUrlTimestamps.delete(u);
+      }
+
+      const urlsToProcess = manual
+        ? candidateUrls
+        : candidateUrls.filter(u => !this.isFailedCached(u));
+
+      if (urlsToProcess.length === 0) {
+        if (manual && !silent) new Notice(t.noticeNoExternal(file.basename));
+        return { ...emptyStats, skipped: skippedCount };
+      }
+
+      // Resolve page Referer from metadataCache with direct YAML frontmatter fallback
       const cachedMetadata = this.app.metadataCache.getFileCache(file);
-      const pageReferer = extractRefererFromFrontmatter(cachedMetadata?.frontmatter);
-
+      const pageReferer = extractSourceUrlFromFrontmatter(cachedMetadata?.frontmatter, content);
       if (pageReferer) {
         console.debug(t.consoleRefererResolved(pageReferer));
       } else {
         console.debug(t.consoleRefererFallback);
       }
 
-      const uniqueUrls = this.extractExternalUrls(content).filter(u => !this.failedUrls.has(u));
-      if (uniqueUrls.length === 0) return;
-
       const attachmentFolder = this.resolveAttachmentFolder(file);
       await this.ensureFolder(attachmentFolder);
 
+      const folderHashMap = this.settings.deduplicateByHash
+        ? await this.getOrBuildFolderHashIndex(attachmentFolder)
+        : null;
+
       const noteName = sanitizeNoteName(file.basename, this.settings.keepOriginalNoteName);
+      const maxBytes = Math.max(1, this.settings.maxImageSizeMB) * 1024 * 1024;
+      const minBytes = Math.max(0, this.settings.minImageBytes);
+      const concurrency = Math.max(1, Math.min(10, this.settings.downloadConcurrency));
 
-      const urlToLocal = new Map<string, { destPath: string; tfile: TFile | null }>();
-      const failedUrls: string[]  = [];
-      let savedIndex = 0;
+      trackedTotal = urlsToProcess.length;
+      this.updateStatusBar(0, trackedTotal);
 
-      const downloadResults = await runWithConcurrency(
-        uniqueUrls.map(url => async () => {
-          const result = await this.downloadImage(url, pageReferer);
-          return { url, ...result };
+      interface PreparedDownload {
+        url: string;
+        ok: boolean;
+        reason?: string;
+        buffer?: ArrayBuffer;
+        ext?: string;
+        hash?: string;
+      }
+
+      const preparedResults = await runWithConcurrency<PreparedDownload>(
+        urlsToProcess.map(url => async () => {
+          try {
+            const meta = urlMeta.get(url);
+            let rawBuffer: ArrayBuffer;
+            let ext: string;
+            let mime: string;
+            let isAnimated: boolean;
+
+            if (meta?.isDataUri) {
+              const decoded = decodeBase64DataUri(url);
+              if (!decoded) {
+                return { url, ok: false, reason: 'Invalid base64 data URI' };
+              }
+              const check = validateImagePayload(decoded.buffer, decoded.mime, 'data-uri', {
+                minBytes,
+                maxBytes,
+              });
+              if (!check.valid) {
+                return { url, ok: false, reason: `${check.reason}: ${check.detail}` };
+              }
+              rawBuffer = decoded.buffer;
+              ext = check.ext;
+              mime = check.mime;
+              isAnimated = check.isAnimated;
+            } else {
+              const res = await downloadImageWithRetry(this.obsidianFetch, url, {
+                pageReferer,
+                userAgent: this._userAgent,
+                timeoutMs: this.settings.requestTimeoutMs,
+                minBytes,
+                maxBytes,
+                onLog: (level, msg) => {
+                  if (level === 'warn') console.warn(msg);
+                  else console.debug(msg);
+                },
+              });
+              if (!res.ok) {
+                return { url, ok: false, reason: res.reason };
+              }
+              rawBuffer = res.buffer;
+              ext = res.ext;
+              mime = res.mime;
+              isAnimated = res.isAnimated;
+            }
+
+            // Optional Canvas compression / WebP conversion
+            const finalImg = await compressImageIfEnabled(rawBuffer, ext, mime, isAnimated, {
+              enabled: this.settings.enableCompression,
+              format: this.settings.compressionFormat,
+              quality: this.settings.compressionQuality,
+              maxWidth: this.settings.compressionMaxWidth,
+            });
+
+            const hash = await sha256Hex(finalImg.buffer);
+            return {
+              url,
+              ok: true,
+              buffer: finalImg.buffer,
+              ext: finalImg.ext,
+              hash,
+            };
+          } finally {
+            trackedDone++;
+            this.updateStatusBar(1, 0);
+          }
         }),
-        DOWNLOAD_CONCURRENCY
+        concurrency
       );
 
-      for (const { url, buffer, ext } of downloadResults) {
-        if (!buffer) {
-          this.failedUrls.add(url);
-          failedUrls.push(url);
-          console.warn(t.consoleKeepOriginal(url));
+      const urlToLocal = new Map<string, { destPath: string; tfile: TFile | null }>();
+      const failedUrls: string[] = [];
+      let savedIndex = 0;
+      let savedCount = 0;
+      let reusedCount = 0;
+
+      for (const item of preparedResults) {
+        if (!item.ok || !item.buffer || !item.ext) {
+          if (!item.url.startsWith('data:')) this.markFailedUrl(item.url);
+          failedUrls.push(item.url);
+          console.warn(t.consoleKeepOriginal(item.url, item.reason ?? 'unknown'));
           continue;
         }
 
-        const stem = this.formatNameTemplate(this.settings.imageNameTemplate, noteName, savedIndex);
-        const rawName = `${stem}${ext}`;
-        const destPath = await this.resolveDestPath(attachmentFolder, rawName);
+        // SHA-256 content deduplication within note, target folder, and concurrent in-flight writes
+        const dedupKey = folderHashMap && item.hash ? `${attachmentFolder}\0${item.hash}` : null;
+        if (folderHashMap && item.hash && dedupKey) {
+          const existingPath = folderHashMap.get(item.hash);
+          if (existingPath) {
+            const existingFile = this.app.vault.getAbstractFileByPath(existingPath);
+            if (existingFile instanceof TFile) {
+              urlToLocal.set(item.url, { destPath: existingPath, tfile: existingFile });
+              reusedCount++;
+              continue;
+            }
+            // Cached file was moved/deleted since indexing; drop stale entry
+            folderHashMap.delete(item.hash);
+          }
+
+          const inflightCreate = this.inflightDedupCreates.get(dedupKey);
+          if (inflightCreate) {
+            try {
+              const created = await inflightCreate;
+              urlToLocal.set(item.url, created);
+              reusedCount++;
+              continue;
+            } catch {
+              // Concurrent creator failed; fall through and try creating ourselves
+            }
+          }
+        }
+
+        const stem = this.formatNameTemplate(
+          this.settings.imageNameTemplate,
+          noteName,
+          savedIndex,
+          item.hash
+        );
+        const rawName = `${stem}${item.ext}`;
+
+        const createPromise = this.createBinaryUnique(attachmentFolder, rawName, item.buffer);
+        if (dedupKey) this.inflightDedupCreates.set(dedupKey, createPromise);
 
         try {
-          // 高层 API：返回 TFile 并立即注册进文件抽象层，供 fileToLinktext 使用
-          // High-level API: returns TFile and registers it in the file abstraction layer immediately for fileToLinktext
-          const tf = await this.app.vault.createBinary(destPath, buffer);
-          urlToLocal.set(url, { destPath, tfile: tf });
-          savedIndex++;
-        } catch {
-          // TOCTOU 兜底：resolveDestPath 探测后极短窗口内被占用导致 createBinary 抛错，回退可覆盖写入
-          // TOCTOU fallback: createBinary throws if the path is taken in the tiny window after resolveDestPath; fall back to overwrite-capable write
-          try {
-            await this.app.vault.adapter.writeBinary(destPath, buffer);
-            urlToLocal.set(url, { destPath, tfile: null });
-            savedIndex++;
-          } catch (err2) {
-            this.failedUrls.add(url);
-            failedUrls.push(url);
-            console.error(t.consoleWriteFailed(destPath, err2));
+          const { destPath, tfile } = await createPromise;
+          urlToLocal.set(item.url, { destPath, tfile });
+          if (folderHashMap && item.hash) {
+            folderHashMap.set(item.hash, destPath);
           }
+          savedIndex++;
+          savedCount++;
+        } catch (err) {
+          if (!item.url.startsWith('data:')) this.markFailedUrl(item.url);
+          failedUrls.push(item.url);
+          console.error(t.consoleWriteFailed(rawName, err));
+        } finally {
+          if (dedupKey) this.inflightDedupCreates.delete(dedupKey);
         }
       }
 
       if (urlToLocal.size > 0) {
-        // 实时读取 Obsidian「使用 Wiki 格式」设置，与 newLinkFormat 的实时性对齐
-        // Read Obsidian "Use Wiki Links" setting live, aligned with newLinkFormat's live behavior
         const vaultWithConfig = this.app.vault as typeof this.app.vault & { getConfig(key: string): unknown };
         const useMarkdownLinks = (vaultWithConfig.getConfig('useMarkdownLinks') as boolean) ?? false;
+
+        const urlToLinkText = new Map<string, string>();
+        for (const [url, { destPath, tfile }] of urlToLocal) {
+          urlToLinkText.set(url, this.resolveLinkText(tfile, destPath, file));
+        }
+
         try {
+          this.selfWriteTimestamps.set(file.path, Date.now());
           await this.app.vault.process(file, (currentContent) => {
-            let updated = currentContent;
-            for (const [url, { destPath, tfile }] of urlToLocal) {
-              // 把目标路径解析为跟随 Obsidian「内部链接类型」的链接文本
-              // Resolve the destination path into link-text that follows Obsidian "New link format"
-              const linkText = this.resolveLinkText(tfile, destPath, file);
-              const urlEscaped = url.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-              const linkedMdRe = new RegExp(
-                `\\[!\\[([^\\]]*)\\]\\(${urlEscaped}(?:\\s+(?:"[^"]*"|'[^']*'))?\\)\\]\\(([^)]+)\\)`,
-                'g'
-              );
-              updated = updated.replace(linkedMdRe, (_, alt: string, linkUrl: string) =>
-                formatLinkedImageLink(linkText, alt, linkUrl, useMarkdownLinks)
-              );
-
-              const mdRe = new RegExp(
-                `!\\[([^\\]]*)\\]\\(${urlEscaped}(?:\\s+(?:"[^"]*"|'[^']*'))?\\)`,
-                'g'
-              );
-              updated = updated.replace(mdRe, (_, alt: string) =>
-                formatImageLink(linkText, alt, useMarkdownLinks)
-              );
-
-              const htmlRe = new RegExp(
-                `<img\\s[^>]*\\bsrc=(?:"${urlEscaped}"|'${urlEscaped}')[^>]*>`,
-                'gi'
-              );
-              updated = updated.replace(htmlRe, (fullTag: string) => {
-                const altMatch = fullTag.match(/\balt=(?:"([^"]*)"|'([^']*)')/i);
-                const alt = altMatch ? (altMatch[1] ?? altMatch[2] ?? '') : '';
-                return formatImageLink(linkText, alt, useMarkdownLinks);
-              });
-            }
+            const { updated } = applyImageReplacements(currentContent, urlToLinkText, {
+              ...extractOpts,
+              useMarkdownLinks,
+            });
             return updated;
           });
+          this.selfWriteTimestamps.set(file.path, Date.now());
         } catch (err) {
           console.error(t.consoleWriteBackError, err);
-          new Notice(t.noticeWriteError(file.basename));
-          return;
+          if (!silent) new Notice(t.noticeWriteError(file.basename));
+          return {
+            succeeded: savedCount,
+            reused: reusedCount,
+            failed: failedUrls.length,
+            skipped: skippedCount,
+            failedUrls,
+          };
         }
       }
 
-      const successCount = urlToLocal.size;
-      if (failedUrls.length === 0 && successCount > 0) {
-        new Notice(t.noticeSuccess(successCount, file.basename));
+      const totalOk = savedCount + reusedCount;
+      if (!silent) {
+        if (failedUrls.length === 0 && totalOk > 0) {
+          new Notice(t.noticeSuccess(savedCount, reusedCount, file.basename));
+        } else if (failedUrls.length > 0) {
+          new Notice(t.noticePartial(totalOk, failedUrls.length, file.basename), 8000);
+          console.warn(t.consoleFailedUrls + '\n' + failedUrls.join('\n'));
+        }
       } else if (failedUrls.length > 0) {
-        new Notice(t.noticePartial(successCount, failedUrls.length, file.basename), 8000);
         console.warn(t.consoleFailedUrls + '\n' + failedUrls.join('\n'));
       }
 
+      return {
+        succeeded: savedCount,
+        reused: reusedCount,
+        failed: failedUrls.length,
+        skipped: skippedCount,
+        failedUrls,
+      };
     } finally {
-      this.processingFiles.delete(file.path);
+      if (trackedTotal > trackedDone) {
+        this.updateStatusBar(trackedTotal - trackedDone, 0);
+      }
+      this.processingFiles.delete(lockKey);
+
+      const shouldReprocess =
+        this.pendingReprocess.delete(lockKey) || this.pendingReprocess.delete(file.path);
+      if (shouldReprocess) {
+        const refreshed = this.app.vault.getAbstractFileByPath(file.path);
+        if (refreshed instanceof TFile && this.isWatched(refreshed.path)) {
+          this.scheduleFileDownload(refreshed);
+        }
+      }
     }
   }
 
-  // ── 右键菜单：批量下载 / Context menu: batch download ─────────────────────
+  // ── Batch download helpers ──────────────────────────────────────────────
 
-  // 从正文提取去重后的外部图片 URL 列表（markdown 图片 + HTML img 标签）
-  // Extract de-duplicated external image URLs from content (markdown images + HTML img tags)
   extractExternalUrls(content: string): string[] {
-    const mdMatches   = [...content.matchAll(MD_IMAGE_REGEX)];
-    const htmlMatches = [...content.matchAll(HTML_IMG_REGEX)];
-    const allUrls = [
-      ...mdMatches.map(m => m[2]),
-      ...htmlMatches.map(m => m[1] ?? m[2]),
-    ].filter((u): u is string => Boolean(u));
-    return [...new Set(allUrls)];
+    const urls = extractUniqueFetchUrls(content, this.getExtractOptions());
+    return urls.filter(u => u.startsWith('data:') || !isUrlIgnored(u, this._ignoreDomains));
   }
 
-  // 递归收集某文件夹下所有 .md 文件 | Recursively collect all .md files under a folder
   private collectMarkdownFiles(folder: TFolder): TFile[] {
     const result: TFile[] = [];
     const stack: TFolder[] = [folder];
@@ -622,62 +874,110 @@ export default class AutoDownloadAttachmentsPlugin extends Plugin {
     return result;
   }
 
-  // 扫描文件列表，统计含外部图片的文件数与外部图片总数（用于确认弹窗）
-  // Scan files to count those containing external images and the total external image count (for the confirm dialog)
   private async scanExternalImages(files: TFile[]): Promise<ExternalImageScanResult[]> {
     const scanResults: ExternalImageScanResult[] = [];
-    await runWithConcurrency(files.map(f => async () => {
-      try {
-        const content = await this.app.vault.read(f);
-        const urls = this.extractExternalUrls(content);
-        if (urls.length > 0) {
-          scanResults.push({ file: f, content, imageCount: urls.length });
+    await runWithConcurrency(
+      files.map(f => async () => {
+        try {
+          const content = await this.app.vault.read(f);
+          const urls = this.extractExternalUrls(content);
+          if (urls.length > 0) {
+            scanResults.push({ file: f, content, imageCount: urls.length });
+          }
+        } catch (err) {
+          console.warn(this.t.consoleReadError, err);
         }
-      } catch (err) {
-        console.warn(this.t.consoleReadError, err);
-      }
-    }), BATCH_FILE_CONCURRENCY);
+      }),
+      BATCH_FILE_CONCURRENCY
+    );
     return scanResults;
   }
 
   async downloadFolderExternalImages(folder: TFolder): Promise<void> {
-    const t = this.t;
     const mdFiles = this.collectMarkdownFiles(folder);
-    if (mdFiles.length === 0) {
-      new Notice(t.noticeFolderEmpty(folder.name));
-      return;
-    }
-
-    const scanResults = await this.scanExternalImages(mdFiles);
-    const filesWithImages = scanResults.length;
-    const totalImages = scanResults.reduce((sum, result) => sum + result.imageCount, 0);
-    if (totalImages === 0) {
-      new Notice(t.noticeNoExternal(folder.name));
-      return;
-    }
-
-    const confirmed = await this.confirmDialog(
-      t.confirmTitle,
-      t.confirmBody(filesWithImages, totalImages, folder.name),
-    );
-    if (!confirmed) {
-      new Notice(t.noticeCancelled);
-      return;
-    }
-
-    let completedFiles = 0;
-    await runWithConcurrency(scanResults.map(result => async () => {
-      await this.downloadImagesInFile(result.file, result.content);
-      completedFiles++;
-      if (completedFiles % BATCH_PROGRESS_INTERVAL === 0 || completedFiles === scanResults.length) {
-        new Notice(t.noticeBatchProgress(completedFiles, scanResults.length, folder.name));
-      }
-    }), BATCH_FILE_CONCURRENCY);
-    new Notice(t.noticeBatchDone(folder.name));
+    const label = folder.name || '/';
+    await this.runBatchDownload(mdFiles, label);
   }
 
-  // 简易确认弹窗：返回用户是否点击了主操作按钮
-  // Minimal confirm dialog: resolves to whether the primary button was clicked
+  async downloadWatchedFoldersExternalImages(): Promise<void> {
+    const allMd = this.app.vault.getMarkdownFiles().filter(f => this.isWatched(f.path));
+    const label = this._watchedFolders.join(', ') || 'Watched folders';
+    await this.runBatchDownload(allMd, label);
+  }
+
+  private async runBatchDownload(mdFiles: TFile[], label: string): Promise<void> {
+    const t = this.t;
+    if (this.batchRunning || this.activeBatchAbort) {
+      new Notice(t.noticeBatchAlreadyRunning);
+      return;
+    }
+
+    if (mdFiles.length === 0) {
+      new Notice(t.noticeFolderEmpty(label));
+      return;
+    }
+
+    this.batchRunning = true;
+    try {
+      const scanResults = await this.scanExternalImages(mdFiles);
+      const filesWithImages = scanResults.length;
+      const totalImages = scanResults.reduce((sum, r) => sum + r.imageCount, 0);
+      if (totalImages === 0) {
+        new Notice(t.noticeNoExternal(label));
+        return;
+      }
+
+      const confirmed = await this.confirmDialog(
+        t.confirmTitle,
+        t.confirmBody(filesWithImages, totalImages, label)
+      );
+      if (!confirmed) {
+        new Notice(t.noticeCancelled);
+        return;
+      }
+
+      const abortToken = { cancelled: false };
+      this.activeBatchAbort = abortToken;
+
+      let completedFiles = 0;
+      let totalSaved = 0;
+      let totalReused = 0;
+      let totalFailed = 0;
+
+      await runWithConcurrency(
+        scanResults.map(result => async () => {
+          if (abortToken.cancelled) return;
+          // Omit stale pre-modal cachedContent so fresh note content is read right before downloading
+          const stats = await this.downloadImagesInFile(result.file, {
+            manual: true,
+            silent: true,
+          });
+          totalSaved += stats.succeeded;
+          totalReused += stats.reused;
+          totalFailed += stats.failed;
+          completedFiles++;
+          if (
+            !abortToken.cancelled &&
+            (completedFiles % BATCH_PROGRESS_INTERVAL === 0 || completedFiles === scanResults.length)
+          ) {
+            new Notice(t.noticeBatchProgress(completedFiles, scanResults.length, label));
+          }
+        }),
+        BATCH_FILE_CONCURRENCY
+      );
+
+      if (abortToken.cancelled) {
+        new Notice(t.noticeCancelled);
+      } else {
+        new Notice(t.noticeBatchDone(label, totalSaved, totalReused, totalFailed), 8000);
+      }
+    } finally {
+      this.activeBatchAbort = null;
+      this.batchRunning = false;
+      this.updateStatusBar(0, 0);
+    }
+  }
+
   private confirmDialog(title: string, body: string): Promise<boolean> {
     const t = this.t;
     return new Promise(resolve => {
@@ -702,176 +1002,11 @@ export default class AutoDownloadAttachmentsPlugin extends Plugin {
     });
   }
 
-  // ── 下载方法 / Download methods ──────────────────────────────────────────
-
-  async downloadImage(url: string, pageReferer?: string): Promise<{ buffer: ArrayBuffer | null; ext: string }> {
-    if (!this._httpsModule) return FAILED_DOWNLOAD;
-
-    const t = this.t;
-    const imageOrigin = new URL(url).origin;
-
-    const referersToTry: string[] = pageReferer && pageReferer !== imageOrigin
-      ? [pageReferer, imageOrigin]
-      : [pageReferer ?? imageOrigin];
-
-    return this._tryReferers(this._httpsModule, url, referersToTry, 3, t);
-  }
-
-  private async _tryReferers(
-    https: HttpsModule,
-    url: string,
-    referersToTry: string[],
-    maxRetries: number,
-    t: TranslationMap,
-  ): Promise<{ buffer: ArrayBuffer | null; ext: string }> {
-    for (const referer of referersToTry) {
-      for (let attempt = 1; attempt <= maxRetries; attempt++) {
-        const result = await this._httpsGet(https, url, referer);
-
-        switch (result.type) {
-          case 'success':
-            return this.validateResponse(result.buffer, result.contentType, url);
-
-          case 'non-403-4xx':
-            console.warn(t.console4xx(result.status, url));
-            return FAILED_DOWNLOAD;
-
-          case '403':
-            console.warn(t.console4xx(403, url));
-            break;
-
-          case 'network-error':
-          case 'too-many-redirects':
-            if (attempt === maxRetries) {
-              console.warn(t.consoleGiveUp(attempt, url, result.error!));
-              break;
-            }
-            console.warn(t.consoleRetry(attempt, RETRY_DELAY_MS, url, result.error!));
-            await sleep(RETRY_DELAY_MS);
-            continue;
-        }
-        break;
-      }
-    }
-
-    return FAILED_DOWNLOAD;
-  }
-
-  private _httpsGet(
-    https: HttpsModule,
-    url: string,
-    referer: string,
-  ): Promise<{ type: 'success'; buffer: ArrayBuffer; contentType: string } | { type: '403' | 'non-403-4xx'; status: number } | { type: 'network-error' | 'too-many-redirects'; error?: string }> {
-    return new Promise((resolve) => {
-      let currentUrl = url;
-      let hops = 0;
-
-      const makeRequest = (requestUrl: string): void => {
-        const parsedUrl = new URL(requestUrl);
-        const options = {
-          hostname: parsedUrl.hostname,
-          path: parsedUrl.pathname + parsedUrl.search,
-          method: 'GET' as const,
-          headers: {
-            'Referer':    referer,
-            'User-Agent': this._userAgent,
-            'Accept':     'image/avif,image/webp,image/png,image/svg+xml,image/*,*/*;q=0.8',
-          },
-          timeout: HTTPS_TIMEOUT_MS,
-        };
-
-        const req = https.get(options, (res: HttpsResponse) => {
-          if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-            if (hops >= MAX_REDIRECTS) {
-              resolve({ type: 'too-many-redirects' });
-              return;
-            }
-            hops++;
-            currentUrl = new URL(res.headers.location as string, currentUrl).toString();
-            makeRequest(currentUrl);
-            return;
-          }
-
-          if (res.statusCode && res.statusCode >= 400 && res.statusCode < 500) {
-            resolve({ type: res.statusCode === 403 ? '403' : 'non-403-4xx', status: res.statusCode });
-            return;
-          }
-
-          if (!res.statusCode || res.statusCode >= 300) {
-            resolve({ type: 'network-error', error: `HTTP ${res.statusCode}` });
-            return;
-          }
-
-          const contentType = (res.headers['content-type'] as string) ?? '';
-          const chunks: Buffer[] = [];
-
-          res.on('data', (chunk: Buffer) => { chunks.push(chunk); });
-
-          res.on('end', () => {
-            const buffer = Buffer.concat(chunks);
-            const arrayBuffer = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
-            resolve({ type: 'success', buffer: arrayBuffer, contentType });
-          });
-        });
-
-        req.on('error', (err: Error) => {
-          resolve({ type: 'network-error', error: err.message });
-        });
-
-        req.on('timeout', () => {
-          req.destroy();
-          resolve({ type: 'network-error', error: 'Request timeout' });
-        });
-      };
-
-      makeRequest(url);
-    });
-  }
-
-  private validateResponse(rawBuffer: ArrayBuffer, contentType: string, url: string): { buffer: ArrayBuffer | null; ext: string } {
-    const t = this.t;
-
-    const isImage  = contentType.startsWith('image/');
-    const isBinary = contentType.includes('application/octet-stream') || contentType === '';
-    if (!isImage && !isBinary) {
-      console.warn(t.consoleSkipNonImage(contentType, url));
-      return FAILED_DOWNLOAD;
-    }
-
-    if (rawBuffer.byteLength < MIN_IMAGE_BYTES) {
-      console.warn(t.consoleSkipTooSmall(rawBuffer.byteLength, url));
-      return FAILED_DOWNLOAD;
-    }
-
-    const ext = this.extFromContentType(contentType) ?? this.extractExt(url);
-    return { buffer: rawBuffer, ext };
-  }
-
-  extFromContentType(contentType: string): string | null {
-    const mimeKey = contentType.split(';')[0]?.trim() ?? '';
-    return MIME_EXT_MAP[mimeKey] ?? null;
-  }
-
-  // 解析目标路径，若同名文件已存在则追加 (2)、(3)… 后缀
-  // Resolve destination path, appending (2), (3)... if a file with the same name exists
-  async resolveDestPath(folder: string, baseName: string): Promise<string> {
-    let candidate = normalizePath(`${folder}/${baseName}`);
-    if (!await this.app.vault.adapter.exists(candidate)) return candidate;
-
-    const ext  = baseName.match(/\.[^.]+$/)?.[0] ?? '';
-    const stem = baseName.slice(0, baseName.length - ext.length);
-    for (let counter = 2; counter <= 99; counter++) {
-      candidate = normalizePath(`${folder}/${stem}(${counter})${ext}`);
-      if (!await this.app.vault.adapter.exists(candidate)) return candidate;
-    }
-    return normalizePath(`${folder}/${stem}(${Date.now()})${ext}`);
-  }
-
   async ensureFolder(folderPath: string): Promise<void> {
     if (!folderPath || folderPath === '/') return;
     if (await this.app.vault.adapter.exists(folderPath)) return;
 
-    const parts = folderPath.split('/').filter(p => p);
+    const parts = folderPath.split('/').filter(Boolean);
     let current = '';
     for (const part of parts) {
       current = current ? `${current}/${part}` : part;
@@ -885,16 +1020,10 @@ export default class AutoDownloadAttachmentsPlugin extends Plugin {
     }
   }
 
-  // 把已下载图片的 TFile 转成嵌入链接中使用的路径文本（遵循 Obsidian「文件与链接 → 内部链接类型」）
-  // Convert a downloaded image's TFile into the link-text used inside embeds (follows Obsidian "Files & Links → New link format")
-  // fileToLinktext 内部已按 newLinkFormat(shortest/relative/absolute) 输出，无需在此分支
-  // fileToLinktext already outputs per newLinkFormat(shortest/relative/absolute); no branching needed here
   resolveLinkText(imageFile: TFile | null, destPath: string, noteFile: TFile): string {
     if (imageFile) {
       return this.app.metadataCache.fileToLinktext(imageFile, noteFile.path);
     }
-    // 兜底（仅写入回退分支无 TFile 时）：再尝试一次按路径取 TFile，取不到退绝对路径
-    // Fallback (only when write-fallback branch has no TFile): retry by path, else absolute path
     const posix = destPath.replace(/\\/g, '/');
     const tf = this.app.vault.getAbstractFileByPath(posix);
     if (tf instanceof TFile) {
@@ -903,25 +1032,28 @@ export default class AutoDownloadAttachmentsPlugin extends Plugin {
     return posix;
   }
 
-  extractExt(url: string): string {
-    const parts = url.split('?');
-    const noQuery = parts[0] ?? url;
-    const clean = noQuery.split('#')[0] ?? noQuery;
-    const m = clean.match(URL_EXT_REGEX);
-    return m ? `.${(m[1] ?? 'jpg').toLowerCase()}` : DEFAULT_EXT;
-  }
-
   async loadSettings(): Promise<void> {
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData() as Partial<AutoDownloadSettings>);
-    this._resolvedLang   = this.settings.language === 'auto' ? detectObsidianLang() : this.settings.language;
-    this._watchedFolders = parseFolders(this.settings.watchFolders);
+    const saved = (await this.loadData()) as Partial<AutoDownloadSettings> | null;
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, saved ?? {});
+    this.refreshCachedSettings();
     const { userAgent } = window.navigator;
-    this._userAgent = userAgent;
+    this._userAgent = userAgent ?? '';
   }
 
   async saveSettings(): Promise<void> {
     await this.saveData(this.settings);
-    this._resolvedLang   = this.settings.language === 'auto' ? detectObsidianLang() : this.settings.language;
-    this._watchedFolders = parseFolders(this.settings.watchFolders);
+    this.refreshCachedSettings();
+  }
+
+  private refreshCachedSettings(): void {
+    this._resolvedLang =
+      this.settings.language === 'auto' ? detectObsidianLang() : this.settings.language;
+    this._watchedFolders = parseFolderLines(String(this.settings.watchFolders ?? ''));
+    this._excludeFolders = parseFolderLines(String(this.settings.excludeFolders ?? ''));
+    this._ignoreDomains = String(this.settings.ignoreDomains ?? '')
+      .split(/\r?\n/)
+      .map(s => s.trim())
+      .filter(Boolean);
+    this._frontmatterImageProps = parseListItems(String(this.settings.frontmatterImageProps ?? ''));
   }
 }

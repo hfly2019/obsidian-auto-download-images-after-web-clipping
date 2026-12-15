@@ -1,20 +1,30 @@
-/* 监听文件夹输入框：等宽字体，铺满宽度 */
-/* Watch folders textarea: monospace font, full width */
+/* 监听文件夹 / 排除目录 / 忽略域名输入框：等宽字体，铺满宽度 */
+/* Watch / exclude / ignore textarea: monospace font, full width */
 .auto-dl-folder-input {
   width: 100%;
   font-family: var(--font-monospace);
 }
 
-/* 防抖延迟输入框：固定窄宽度 */
-/* Debounce delay input: fixed narrow width */
-.auto-dl-delay-input {
-  width: 80px;
+/* 防抖延迟与数字参数输入框：固定窄宽度 */
+/* Debounce delay & numeric inputs: compact width */
+.auto-dl-delay-input,
+.auto-dl-number-input {
+  width: 90px;
 }
 
 /* 自定义子文件夹名称输入框：中等宽度 */
 /* Custom subfolder name input: medium width */
 .auto-dl-custom-folder-input {
-  width: 200px;
+  width: 220px;
+}
+
+/* 路径模板与文件名模板输入框：加宽等宽字体，完整显示长模板 */
+/* Path & filename template inputs: wider monospace box for long templates */
+.auto-dl-template-folder-input,
+.auto-dl-image-name-input {
+  width: 320px;
+  max-width: 100%;
+  font-family: var(--font-monospace);
 }
 
 /* 模板实时预览行：等宽强调色小字 */
@@ -24,10 +34,25 @@
   color: var(--text-accent);
   font-size: var(--font-smallest);
   margin-top: 4px;
+  word-break: break-all;
 }
 
 /* 监听文件夹输入框容器：防止 flex 撑开 */
 /* Watch folder input container: prevent flex stretch */
 .auto-dl-folder-input-container {
   flex: 0 0 auto;
+}
+
+/* 状态栏下载进度项 */
+/* Status bar download progress indicator */
+.auto-dl-status-bar {
+  font-variant-numeric: tabular-nums;
+}
+
+.auto-dl-status-bar.is-cancellable {
+  cursor: pointer;
+}
+
+.auto-dl-status-hidden {
+  display: none;
 }

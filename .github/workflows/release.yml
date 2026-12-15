@@ -29,11 +29,11 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '18'
+          node-version: '20'
 
-      # 安装依赖并编译 TypeScript | Install dependencies and compile TypeScript
-      - name: Install dependencies and build
-        run: npm install --legacy-peer-deps && npm run build
+      # 安装依赖、运行测试并编译 TypeScript | Install dependencies, run tests, and build
+      - name: Install dependencies, test, and build
+        run: npm install --legacy-peer-deps && npm test && npm run build
 
       # 从 manifest.json 读取版本号 | Read version from manifest.json
       - name: Read manifest metadata
@@ -50,6 +50,7 @@ jobs:
           subject-path: |
             main.js
             manifest.json
+            styles.css
 
       # 若同名 Release/Tag 已存在则先删除，确保内容始终是最新的
       # Delete existing release and tag if present, so the latest content always wins
@@ -68,3 +69,4 @@ jobs:
           files: |
             main.js
             manifest.json
+            styles.css
